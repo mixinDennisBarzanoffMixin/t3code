@@ -83,6 +83,7 @@ export const PreviewAutomationLoadError = Schema.Struct({
 export type PreviewAutomationLoadError = typeof PreviewAutomationLoadError.Type;
 
 export const PreviewAutomationStatus = Schema.Struct({
+  debug: Schema.optional(Schema.Struct({ endpoint: Schema.String, paused: Schema.Boolean })),
   available: Schema.Boolean,
   visible: Schema.Boolean.annotate({ description: VISIBLE_DESCRIPTION }),
   /** Set when `visible` is false for an open tab, so an agent can tell the user where to find it. */
@@ -155,6 +156,10 @@ export const PreviewAutomationDialogInput = Schema.Struct({
 export type PreviewAutomationDialogInput = typeof PreviewAutomationDialogInput.Type;
 
 export const PreviewAutomationOpenInput = Schema.Struct({
+  debug: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Explicitly launch an isolated debug browser with a loopback CDP endpoint for an IDE. Default false.",
+  }),
   ...PreviewAutomationTabTargetFields,
   url: Schema.optional(BoundedUrl).annotate({
     description: `First page URL. ${URL_GUIDANCE} Omit to open a blank tab.`,
