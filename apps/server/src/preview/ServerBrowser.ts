@@ -1024,6 +1024,7 @@ const make = Effect.gen(function* () {
       tab.page.url() !== url
     )
       return;
+    if (tab.debug) tab.debug.title = title;
     report(tab, {
       _tag: "Success",
       url: ServerBrowserPage.withoutDataPayload(url).slice(0, 2048),
@@ -2449,9 +2450,11 @@ const make = Effect.gen(function* () {
       tab.desktop
         ? withinStatusDeadline(desktopStatusViewport(tab), () => tab.desktopViewport)
         : tab.page.viewportSize(),
-      statusUrl === null || tab.dialog || tab.debug?.paused
-        ? null
-        : withinStatusDeadline(
+      tab.debug
+        ? tab.debug.title || null
+        : statusUrl === null || tab.dialog
+          ? null
+          : withinStatusDeadline(
             tab.page.title().catch(() => ""),
             () => "",
           ).then((title) => title || null),
