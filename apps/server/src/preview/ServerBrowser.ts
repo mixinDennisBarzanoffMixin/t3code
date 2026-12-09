@@ -534,7 +534,7 @@ interface ServerTab {
   readonly desktop: { readonly close: () => Promise<void> } | null;
   /** A desktop app was connected but did not take the tab, so it runs without the user's profile. */
   readonly desktopMissed: boolean;
-  
+
   readonly external: ExternalLease | null;
   readonly profileId: string | undefined;
   readonly openerTabId: string | undefined;
@@ -2525,9 +2525,9 @@ const make = Effect.gen(function* () {
         : statusUrl === null || tab.dialog
           ? null
           : withinStatusDeadline(
-            tab.page.title().catch(() => ""),
-            () => "",
-          ).then((title) => title || null),
+              tab.page.title().catch(() => ""),
+              () => "",
+            ).then((title) => title || null),
     ]);
     const visible = isVisible(tab);
     return {
@@ -3339,12 +3339,20 @@ const make = Effect.gen(function* () {
     );
   };
 
-  const executeTabOperation = async (tab: ServerTab, request: PreviewAutomationRequest, deadlineMs: number) => {
+  const executeTabOperation = async (
+    tab: ServerTab,
+    request: PreviewAutomationRequest,
+    deadlineMs: number,
+  ) => {
     if (tab.debug) return tab.debug.run(() => executeUnpausedOperation(tab, request, deadlineMs));
     return executeUnpausedOperation(tab, request, deadlineMs);
   };
 
-  const executeUnpausedOperation = async (tab: ServerTab, request: PreviewAutomationRequest, deadlineMs: number) => {
+  const executeUnpausedOperation = async (
+    tab: ServerTab,
+    request: PreviewAutomationRequest,
+    deadlineMs: number,
+  ) => {
     const input = request.input;
     switch (request.operation) {
       case "navigate": {

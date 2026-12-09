@@ -12,6 +12,7 @@ it("allows an external IDE session to resume a managed debug browser without ter
   const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-debug-test-"));
   const pool = new ServerBrowserContexts({
     profilesDir: directory,
+    chrome: { version: "140.0.0.0", platform: "linux" },
     executable: async () => chromium.executablePath(),
   });
   try {
@@ -61,6 +62,7 @@ it("adopts the selected page of an IDE browser without closing it", async () => 
   const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-debug-test-"));
   const pool = new ServerBrowserContexts({
     profilesDir: directory,
+    chrome: { version: "140.0.0.0", platform: "linux" },
     executable: async () => chromium.executablePath(),
   });
   try {

@@ -469,6 +469,7 @@ const desktopConnections: Array<{
   endpoint: string;
   context: ReturnType<typeof makeContext>;
   close?: ReturnType<typeof vi.fn>;
+  browser?: { close: ReturnType<typeof vi.fn> };
 }> = [];
 const testThread = {
   threadId: ThreadId.make("browser-test-thread"),
