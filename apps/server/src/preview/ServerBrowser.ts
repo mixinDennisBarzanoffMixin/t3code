@@ -1609,6 +1609,19 @@ const make = Effect.gen(function* () {
       tab.loadError = { url, code, description };
       report(tab, { _tag: "LoadFailed", url, title: "", code, description });
     });
+    // An IDE or script drives a debug browser over its own CDP connection, which never passes
+    // markUsed. What the page does for that client is the only sign it is in use, and closing an
+    // idle debug tab closes the whole Chromium under the run.
+    if (tab.debug) {
+      const touch = () => {
+        tab.usedAt = Date.now();
+      };
+      page.on("request", touch);
+      page.on("response", touch);
+      page.on("console", touch);
+      page.on("framenavigated", touch);
+      cdp.on("Debugger.resumed", touch);
+    }
     page.on("response", (response) => {
       pushBounded(tab.networkEntries, {
         url: ServerBrowserPage.withoutDataPayload(response.url()),
@@ -2099,6 +2112,8 @@ const make = Effect.gen(function* () {
         tab.control.agentId !== null &&
         !reclaimingTabs.has(tab) &&
         !isVisible(tab) &&
+        // Stopped at a breakpoint no page event arrives, yet someone is mid-debug.
+        !tab.debug?.paused &&
         tab.usedAt < cutoff,
     );
   };
