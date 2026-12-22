@@ -52,6 +52,7 @@ const fakeContextsLayer = Layer.succeed(ServerBrowser.ServerBrowserContextsProvi
       if (realContextOverride) return realContextOverride;
       contextRequests.push({ profileId, isolated: isolationKey !== undefined });
       if (contextFailure) throw contextFailure;
+      await contextGate?.promise;
       const context = makeContext(options.onContextClose);
       const setupFailure = pageSetupFailure;
       if (setupFailure) {
@@ -389,6 +390,7 @@ let heldStill: (() => Promise<void>) | null = null;
 let pageCopy = "";
 let keyCopy = "";
 let contextFailure: Error | null = null;
+let contextGate: PromiseWithResolvers<void> | null = null;
 let pageSetupFailure: Error | null = null;
 let initialNavigation: (() => Promise<void>) | null = null;
 let desktopRendersNext = false;
@@ -558,6 +560,7 @@ beforeEach(() => {
   contextRequests.length = 0;
   heldStill = null;
   contextFailure = null;
+  contextGate = null;
   pageSetupFailure = null;
   initialNavigation = null;
   pageCopy = "";
