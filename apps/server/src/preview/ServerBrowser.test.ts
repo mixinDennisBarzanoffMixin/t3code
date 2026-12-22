@@ -75,7 +75,7 @@ const fakeContextsLayer = Layer.succeed(ServerBrowser.ServerBrowserContextsProvi
       const close = vi.fn(async () => {});
       desktopConnections.push({ endpoint, context, close });
       return {
-        browser: { close },
+        browser: { close } as unknown as Browser,
         page: context.page as unknown as Page,
         id: "ide-page",
       };
@@ -1958,6 +1958,50 @@ it.effect(
         expect(yield* present).toBe(false);
       }),
     ).pipe(Effect.provide(layer)),
+);
+
+it.effect("preview_status names who closed a tab: the idle reaper, then preview_close", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      yield* ServerBrowser.ServerBrowser;
+      const broker = yield* Broker.PreviewAutomationBroker;
+      yield* Effect.yieldNow;
+      const open = () =>
+        broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "open",
+          input: { debug: true, reuseExistingTab: false, show: false },
+        });
+      const first = yield* open();
+      // Past the 30-minute idle limit, the sweep reaps the idle debug tab.
+      now.mockReturnValue(40 * 60 * 1000);
+      yield* TestClock.adjust("2 minutes");
+      const afterReap = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "status",
+        input: {},
+      });
+      expect(afterReap.recentCloses).toMatchObject([
+        { tabId: first.tabId, debug: true, cause: "reaper" },
+      ]);
+      expect(afterReap.recentCloses?.[0]?.detail).toContain("limit 1800 s");
+
+      const second = yield* open();
+      yield* broker.invoke({ scope, operation: "close", input: {}, tabId: second.tabId! });
+      const afterClose = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "status",
+        input: {},
+      });
+      expect(afterClose.recentCloses?.map((close) => close.cause)).toEqual([
+        "reaper",
+        "preview_close",
+      ]);
+      expect(afterClose.recentCloses?.[1]?.by).toContain(`thread ${scope.thread.threadId}`);
+    }),
+  ).pipe(Effect.provide(layer)),
 );
 
 it.effect(

@@ -83,6 +83,19 @@ export const PreviewAutomationLoadError = Schema.Struct({
 });
 export type PreviewAutomationLoadError = typeof PreviewAutomationLoadError.Type;
 
+export const PreviewAutomationTabClose = Schema.Struct({
+  at: Schema.String,
+  tabId: PreviewTabId,
+  debug: Schema.Boolean,
+  /** reaper, slot-reclaimed, preview_close, session-closed, page-closed, browser-exited, open-failed, desktop-detached, crashed */
+  cause: Schema.String,
+  /** Who asked: a thread id (and agent session) where known, otherwise absent. */
+  by: Schema.optional(Schema.String),
+  detail: Schema.optional(Schema.String),
+  url: Schema.NullOr(Schema.String),
+});
+export type PreviewAutomationTabClose = typeof PreviewAutomationTabClose.Type;
+
 export const PreviewAutomationStatus = Schema.Struct({
   browser: Schema.optional(Schema.Literals(["desktop", "server", "external"])),
   browsers: Schema.optional(Schema.Array(PreviewRuntime)),
@@ -147,6 +160,8 @@ export const PreviewAutomationStatus = Schema.Struct({
   ),
   profiles: Schema.optional(Schema.Array(PreviewAutomationProfile)),
   defaultProfileId: Schema.optional(BrowserProfileId),
+  /** The last tabs of this thread that closed, newest last, with the cause and who asked. */
+  recentCloses: Schema.optional(Schema.Array(PreviewAutomationTabClose)),
 });
 export type PreviewAutomationStatus = typeof PreviewAutomationStatus.Type;
 

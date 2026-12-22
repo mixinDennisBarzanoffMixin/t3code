@@ -38,6 +38,7 @@ import {
   type PreviewAutomationSetColorSchemeInput,
   type PreviewAutomationSnapshotInput,
   type PreviewAutomationStatus,
+  type PreviewAutomationTabClose,
   type PreviewAutomationTypeInput,
   type PreviewAutomationUploadInput,
   type PreviewAutomationWaitForInput,
@@ -45,6 +46,7 @@ import {
   type PreviewEvent,
   type PreviewNavStatus,
   type PreviewSessionSnapshot,
+  PreviewTabId,
   type PreviewViewportSetting,
   ThreadId,
   SERVER_BROWSER_AUTOMATION_CLIENT_ID,
@@ -102,7 +104,13 @@ import { rawAsset } from "../rawAsset.ts";
 
 type ServerBrowserContextsLike = Pick<
   ServerBrowserContexts,
-  "contextFor" | "debugEndpoint" | "scratchPage" | "connectDesktopPage" | "connectDebugPage" | "clearProfile" | "close"
+  | "contextFor"
+  | "debugEndpoint"
+  | "scratchPage"
+  | "connectDesktopPage"
+  | "connectDebugPage"
+  | "clearProfile"
+  | "close"
 >;
 
 interface ServerBrowserContextsFactory {
@@ -446,7 +454,16 @@ const externalLease = (dispose: () => Promise<void>): ExternalLease => {
   return retain();
 };
 
+/** Why a tab went away; `by` names the thread (and agent session) that asked, where one did. */
+interface TabCloseWhy {
+  readonly cause: string;
+  readonly by?: string;
+  readonly detail?: string;
+}
+
 interface ServerTab {
+  /** Set by a caller that closes the session before the tab, so the session event cannot claim the close. */
+  closeWhy?: TabCloseWhy;
   readonly threadId: ThreadId;
   readonly tabId: string;
   readonly page: Page;
@@ -565,6 +582,9 @@ const READ_OPERATIONS: ReadonlySet<PreviewAutomationRequest["operation"]> = new 
 const AGENT_TAB_LIMIT = 8;
 const SERVER_TAB_LIMIT = 32;
 const AGENT_TAB_IDLE_MS = 30 * 60 * 1000;
+/** Tests and proofs shorten the idle limit with this variable (milliseconds). */
+const AGENT_TAB_IDLE_ENV = "T3CODE_PREVIEW_AGENT_TAB_IDLE_MS";
+const RECENT_CLOSE_LIMIT = 5;
 const IDLE_SWEEP_INTERVAL = "1 minute";
 /** Longer than almost every pause between two steps of an agent. */
 const UNWATCHED_PAINT_MS = 2 * 60 * 1000;
@@ -681,6 +701,10 @@ const make = Effect.gen(function* () {
     }
   >();
   const closedSessions = new Set<string>();
+  const recentCloses: Array<PreviewAutomationTabClose & { readonly threadId: string }> = [];
+  const idleLimitMs = Number(
+    (yield* HostProcess.Environment)[AGENT_TAB_IDLE_ENV] ?? AGENT_TAB_IDLE_MS,
+  );
   let hostConnectionId: string | null = null;
   let viewerResizeOrder = 0;
 
@@ -714,14 +738,19 @@ const make = Effect.gen(function* () {
       ),
     onContextClose: (context) => {
       for (const tab of tabs.values()) {
-        if (tab.page.context() === context) dropTab(tab, true);
+        if (tab.page.context() === context)
+          dropTab(tab, true, {
+            cause: "browser-exited",
+            detail: "the Chromium context closed (browser exit, crash or kill)",
+          });
       }
     },
   });
 
   // Playwright cannot reload a crashed page, so a fresh page takes over its tab.
   const reopenCrashedTab = async (tab: ServerTab) => {
-    if (tab.desktop) return dropTab(tab, true);
+    if (tab.desktop)
+      return dropTab(tab, true, { cause: "crashed", detail: "desktop page crashed" });
     const key = tabKey(tab.threadId, tab.tabId);
     if (tabs.get(key) !== tab) return;
     const crash = {
@@ -744,7 +773,7 @@ const make = Effect.gen(function* () {
           })
           .pipe(Effect.ignore),
       );
-      dropTab(tab, false, true);
+      dropTab(tab, false, { cause: "crashed" }, true);
       // A context that is still closing would take the new page down with it.
       if (tab.isolatedContext) await tab.page.context().close().catch(constVoid);
       const { sessions } = await runPromise(manager.list({ threadId: tab.threadId }));
@@ -1193,10 +1222,34 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  const dropTab = (tab: ServerTab, closeSession: boolean, reopening = false) => {
+  const recordClose = (tab: ServerTab, why: TabCloseWhy, reopening: boolean) => {
+    if (reopening) return;
+    const url = ServerBrowserPage.withoutDataPayload(tab.page.url());
+    const entry = {
+      threadId: tab.threadId,
+      at: new Date().toISOString(),
+      tabId: PreviewTabId.make(tab.tabId),
+      debug: tab.debug !== undefined,
+      cause: why.cause,
+      // Agent session ids join their parts with NUL.
+      ...(why.by === undefined ? {} : { by: why.by.replaceAll("\u0000", "/") }),
+      ...(why.detail === undefined ? {} : { detail: why.detail }),
+      url: url === "about:blank" ? null : (URL.parse(url)?.origin ?? null),
+    };
+    recentCloses.push(entry);
+    if (recentCloses.length > 100) recentCloses.shift();
+    runFork(
+      Effect.logInfo(
+        `server preview tab closed: cause=${entry.cause}${entry.by === undefined ? "" : ` by=${entry.by}`}${entry.detail === undefined ? "" : ` (${entry.detail})`} debug=${entry.debug} thread=${entry.threadId} tab=${entry.tabId} url=${entry.url ?? "none"}`,
+      ),
+    );
+  };
+
+  const dropTab = (tab: ServerTab, closeSession: boolean, why: TabCloseWhy, reopening = false) => {
     const key = tabKey(tab.threadId, tab.tabId);
     if (tabs.get(key) !== tab) return;
     tabs.delete(key);
+    recordClose(tab, tab.closeWhy ?? why, reopening);
     tab.closing = true;
     tab.viewerAttached?.resolve();
     clearAbortedNavigation(tab);
@@ -1668,7 +1721,12 @@ const make = Effect.gen(function* () {
       await control.close().catch(constVoid);
       throw new ServerBrowserTabNotFoundError({ threadId: tab.threadId, tabId: tab.tabId });
     }
-    page.on("close", () => dropTab(tab, true));
+    page.on("close", () =>
+      dropTab(tab, true, {
+        cause: "page-closed",
+        detail: "the page closed outside T3 (a CDP client, Chromium exit or crash)",
+      }),
+    );
     page.on("crash", () => reopenCrashedTab(tab));
     tabs.set(key, tab);
     reportLiveTabs();
@@ -2106,7 +2164,7 @@ const make = Effect.gen(function* () {
 
   const reclaimingTabs = new Set<ServerTab>();
   const idleAgentTabs = () => {
-    const cutoff = Date.now() - AGENT_TAB_IDLE_MS;
+    const cutoff = Date.now() - idleLimitMs;
     return [...tabs.values()].filter(
       (tab) =>
         tab.control.agentId !== null &&
@@ -2126,11 +2184,17 @@ const make = Effect.gen(function* () {
     const longestIdle = idleAgentTabs().sort((left, right) => left.usedAt - right.usedAt)[0];
     if (longestIdle) {
       reclaimingTabs.add(longestIdle);
+      const why = {
+        cause: "slot-reclaimed",
+        by: `agent ${agentSessionId}`,
+        detail: `idle ${Math.round((Date.now() - longestIdle.usedAt) / 60_000)} min, its slot went to another open`,
+      };
+      longestIdle.closeWhy = why;
       try {
         await runPromise(
           manager.close({ threadId: longestIdle.threadId, tabId: longestIdle.tabId }),
         );
-        dropTab(longestIdle, false);
+        dropTab(longestIdle, false, why);
       } finally {
         reclaimingTabs.delete(longestIdle);
       }
@@ -2197,7 +2261,13 @@ const make = Effect.gen(function* () {
   // Desktop browsing bypasses streamed viewers and server input tracking,
   // so these idle signals only apply to headless tabs.
   const closeIdleAgentTabs = () => {
-    for (const tab of idleAgentTabs()) if (tab.desktop === null) dropTab(tab, true);
+    for (const tab of idleAgentTabs())
+      if (tab.desktop === null)
+        dropTab(tab, true, {
+          cause: "reaper",
+          detail: `idle ${Math.round((Date.now() - tab.usedAt) / 1000)} s, limit ${Math.round(idleLimitMs / 1000)} s`,
+          ...(tab.control.agentId === null ? {} : { by: `agent ${tab.control.agentId}` }),
+        });
   };
 
   const needsPainting = (tab: ServerTab) =>
@@ -2447,12 +2517,22 @@ const make = Effect.gen(function* () {
     return loadError?.url ?? (url === "about:blank" ? null : url);
   };
 
+  const closesOf = (threadId: string) => {
+    const closes = recentCloses
+      .filter((close) => close.threadId === threadId)
+      .slice(-RECENT_CLOSE_LIMIT)
+      .map(({ threadId: _thread, ...close }) => close);
+    return closes.length === 0 ? {} : { recentCloses: closes };
+  };
+
   const statusWithTitle = async (
     tab: ServerTab | undefined,
     agentSessionId?: string,
+    threadId?: string,
   ): Promise<PreviewAutomationStatus> => {
     if (!tab) {
       return {
+        ...(threadId === undefined ? {} : closesOf(threadId)),
         available: true,
         browsers: desktopChannel.available ? ["server", "desktop"] : ["server"],
         visible: false,
@@ -2516,6 +2596,7 @@ const make = Effect.gen(function* () {
           ...(candidate.profileId === undefined ? {} : { profileId: candidate.profileId }),
         })),
       ...profileStatus(),
+      ...closesOf(tab.threadId),
       downloads: tab.downloads.map(({ fileName, path, sizeBytes, url, completedAt }) => ({
         fileName,
         path,
@@ -3019,6 +3100,7 @@ const make = Effect.gen(function* () {
             ? latestThreadTab(request.threadId, request.agentSessionId)
             : tabs.get(tabKey(request.threadId, request.tabId)),
           request.agentSessionId,
+          request.threadId,
         );
       case "open": {
         if (!request.agentSessionId)
@@ -3181,8 +3263,10 @@ const make = Effect.gen(function* () {
                   if (cause instanceof Error && cause.message.includes("Download is starting")) {
                     throw cause;
                   }
+                  const why = { cause: "open-failed", detail: String(cause).slice(0, 200) };
+                  tab.closeWhy = why;
                   await runPromise(manager.close({ threadId: tab.threadId, tabId: tab.tabId }));
-                  dropTab(tab, false);
+                  dropTab(tab, false, why);
                   throw cause;
                 });
             }
@@ -3264,8 +3348,14 @@ const make = Effect.gen(function* () {
           message: "A human controls this tab.",
           reason: "humanControl",
         });
+      // Set first: the session's closed event races this call and would otherwise claim the close.
+      const why = {
+        cause: "preview_close",
+        by: `thread ${request.threadId}${request.agentSessionId ? ` agent ${request.agentSessionId}` : ""}`,
+      };
+      tab.closeWhy = why;
       await runPromise(manager.close({ threadId: tab.threadId, tabId: tab.tabId }));
-      dropTab(tab, false);
+      dropTab(tab, false, why);
       return {};
     }
     // Resolve dialogs outside the queue, with ownership checked, to unblock waiting clicks.
@@ -3540,7 +3630,11 @@ const make = Effect.gen(function* () {
       if (!tab) return;
       if (event.type === "closed") {
         closedSessions.add(key);
-        dropTab(tab, false);
+        dropTab(tab, false, {
+          cause: "session-closed",
+          detail:
+            "closed through the preview session: the browser panel, thread cleanup or t3_preview_close",
+        });
         closedSessions.delete(key);
         return;
       }
@@ -4316,7 +4410,11 @@ const make = Effect.gen(function* () {
     Stream.runForEach((key) =>
       Effect.sync(() => {
         const tab = tabs.get(tabKey(key.threadId, key.tabId));
-        if (tab?.desktop) dropTab(tab, false);
+        if (tab?.desktop)
+          dropTab(tab, false, {
+            cause: "desktop-detached",
+            detail: "the desktop window stopped showing it",
+          });
       }),
     ),
     Effect.forkScoped,
