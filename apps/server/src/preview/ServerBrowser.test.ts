@@ -1988,6 +1988,61 @@ it.effect(
 );
 
 it.effect(
+  "keeps a debug browser tab from the idle sweep while its page works for a CDP client or it is paused",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+        yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+        yield* ServerBrowser.ServerBrowser;
+        const broker = yield* Broker.PreviewAutomationBroker;
+        const manager = yield* Manager.PreviewManager;
+        yield* Effect.yieldNow;
+        const opened = yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "open",
+          input: { debug: true, reuseExistingTab: false, show: false },
+        });
+        const tabId = PreviewTabId.make(opened.tabId!);
+        const live = contexts.at(-1)!;
+        const minutes = (count: number) => count * 60 * 1000;
+        const sweepAt = (minute: number) => {
+          now.mockReturnValue(minutes(minute));
+          return TestClock.adjust("2 minutes");
+        };
+        // Listing a tab neither counts as use nor attaches a viewer, so it cannot save the tab itself.
+        const present = manager
+          .list({ threadId: scope.thread.threadId })
+          .pipe(Effect.map(({ sessions }) => sessions.some((session) => session.tabId === tabId)));
+
+        // A script drives the page over CDP; T3 sees only the page's own traffic.
+        now.mockReturnValue(minutes(25));
+        live.page.emit("request", {
+          url: () => "https://example.test/api",
+          isNavigationRequest: () => false,
+          frame: () => live.page,
+        });
+        yield* sweepAt(50);
+        expect(yield* present).toBe(true);
+
+        // Stopped at a breakpoint no page event arrives, yet the tab stays.
+        live.sessions[0]!.emit("Debugger.paused");
+        yield* sweepAt(120);
+        expect(yield* present).toBe(true);
+
+        // Resuming counts as use, so a long pause does not get the tab swept right after.
+        live.sessions[0]!.emit("Debugger.resumed");
+        yield* sweepAt(140);
+        expect(yield* present).toBe(true);
+
+        // Left alone, a debug tab is still reclaimed like any idle agent tab.
+        yield* sweepAt(160);
+        expect(yield* present).toBe(false);
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
+it.effect(
   "pausing a controlling viewer releases held keys and mouse buttons in order while keeping control",
   () =>
     Effect.scoped(
