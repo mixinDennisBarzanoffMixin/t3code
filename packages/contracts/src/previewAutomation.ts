@@ -5,6 +5,7 @@ import {
   PREVIEW_VIEWPORT_MAX_AREA,
   PreviewRenderedViewportSize,
   PreviewTabId,
+  PreviewRuntime,
   PreviewViewportPresetId,
   PreviewViewportSetting,
   PreviewViewportSize,
@@ -83,6 +84,9 @@ export const PreviewAutomationLoadError = Schema.Struct({
 export type PreviewAutomationLoadError = typeof PreviewAutomationLoadError.Type;
 
 export const PreviewAutomationStatus = Schema.Struct({
+  browser: Schema.optional(Schema.Literals(["desktop", "server", "external"])),
+  browsers: Schema.optional(Schema.Array(PreviewRuntime)),
+  debug: Schema.optional(Schema.Struct({ endpoint: Schema.String, paused: Schema.Boolean })),
   available: Schema.Boolean,
   visible: Schema.Boolean.annotate({ description: VISIBLE_DESCRIPTION }),
   /** Set when `visible` is false for an open tab, so an agent can tell the user where to find it. */
@@ -155,6 +159,18 @@ export const PreviewAutomationDialogInput = Schema.Struct({
 export type PreviewAutomationDialogInput = typeof PreviewAutomationDialogInput.Type;
 
 export const PreviewAutomationOpenInput = Schema.Struct({
+  browser: Schema.optional(PreviewRuntime).annotate({
+    description:
+      "Select desktop (T3's embedded desktop browser) or server (headless Chromium). See browsers in preview_status. An unavailable desktop fails; it never falls back to server. Omit to retain current behavior.",
+  }),
+  debugEndpoint: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(256))).annotate({
+    description:
+      "Attach an existing Chrome/Edge/Chromium browser through its loopback CDP endpoint, including IDE-launched browsers. The endpoint must be reachable from this environment; this does not launch or discover desktop Chrome.",
+  }),
+  debug: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "Explicitly launch an isolated debug browser with a loopback CDP endpoint for an IDE. Default false.",
+  }),
   ...PreviewAutomationTabTargetFields,
   url: Schema.optional(BoundedUrl).annotate({
     description: `First page URL. ${URL_GUIDANCE} Omit to open a blank tab.`,

@@ -2,6 +2,7 @@
 // Screencasts ignore emulated device scale; real 2x keeps captures sharp.
 // --disable-gpu uses cheaper software compositing while preserving SwiftShader WebGL.
 import { graphemePrefix } from "@t3tools/shared/graphemes";
+import { DebugBrowser } from "./DebugBrowser.ts";
 import {
   BrowserProfile,
   BrowserProfileId,
@@ -101,7 +102,7 @@ import { rawAsset } from "../rawAsset.ts";
 
 type ServerBrowserContextsLike = Pick<
   ServerBrowserContexts,
-  "contextFor" | "scratchPage" | "connectDesktopPage" | "clearProfile" | "close"
+  "contextFor" | "debugEndpoint" | "scratchPage" | "connectDesktopPage" | "connectDebugPage" | "clearProfile" | "close"
 >;
 
 interface ServerBrowserContextsFactory {
@@ -423,11 +424,34 @@ interface PendingDialog {
   readonly dismiss: () => Promise<void>;
 }
 
+interface ExternalLease {
+  readonly close: () => Promise<void>;
+  readonly retain: () => ExternalLease;
+}
+
+const externalLease = (dispose: () => Promise<void>): ExternalLease => {
+  let count = 0;
+  const retain = (): ExternalLease => {
+    count++;
+    let active = true;
+    return {
+      retain,
+      close: async () => {
+        if (!active) return;
+        active = false;
+        if (--count === 0) await dispose();
+      },
+    };
+  };
+  return retain();
+};
+
 interface ServerTab {
   readonly threadId: ThreadId;
   readonly tabId: string;
   readonly page: Page;
   readonly cdp: CDPSession;
+  readonly debug?: DebugBrowser;
   readonly frameSessions: Map<Frame, CDPSession>;
   /** Copy reads run in key order, outside the input queue. */
   copyReads: Promise<void>;
@@ -446,10 +470,13 @@ interface ServerTab {
   readonly onFileChooser: (chooser: FileChooser) => void;
 
   readonly isolatedContext: boolean;
+  readonly browser: "desktop" | "server" | "external";
 
   readonly desktop: { readonly close: () => Promise<void> } | null;
   /** A desktop app was connected but did not take the tab, so it runs without the user's profile. */
   readonly desktopMissed: boolean;
+
+  readonly external: ExternalLease | null;
   readonly profileId: string | undefined;
   readonly openerTabId: string | undefined;
 
@@ -640,10 +667,18 @@ const make = Effect.gen(function* () {
     { readonly agentId: string | null; promise?: Promise<ServerTab> }
   >();
 
+  const externalEndpoints = new Map<string, { endpoint: string; url?: string }>();
+  const externalTargets = new Set<string>();
   const closedPendingTabs = new Set<string>();
   const adoptedPages = new Map<
     string,
-    { readonly page: Page; readonly openerTabId: string; readonly desktopMissed: boolean }
+    {
+      readonly page: Page;
+      readonly openerTabId: string;
+      readonly desktopMissed: boolean;
+      readonly browser: ServerTab["browser"];
+      readonly external?: ExternalLease;
+    }
   >();
   const closedSessions = new Set<string>();
   let hostConnectionId: string | null = null;
@@ -896,6 +931,7 @@ const make = Effect.gen(function* () {
       tab.page.url() !== url
     )
       return;
+    if (tab.debug) tab.debug.title = title;
     report(tab, {
       _tag: "Success",
       url: ServerBrowserPage.withoutDataPayload(url).slice(0, 2048),
@@ -1170,6 +1206,7 @@ const make = Effect.gen(function* () {
     for (const viewer of tab.viewers) viewer.push({ _tag: end });
     void tab.control.close().catch(constVoid);
     if (tab.desktop) void tab.desktop.close().catch(constVoid);
+    else if (tab.external) void tab.external.close().catch(constVoid);
     else {
       const page = tab.page;
       // `runBeforeUnload` returns before the page closes, so closing an isolated context
@@ -1255,10 +1292,35 @@ const make = Effect.gen(function* () {
   ): Promise<ServerTab> => {
     const adopted = adoptedPages.get(tabKey(snapshot.threadId, snapshot.tabId));
     adoptedPages.delete(tabKey(snapshot.threadId, snapshot.tabId));
+    const external = externalEndpoints.get(tabKey(snapshot.threadId, snapshot.tabId));
+    externalEndpoints.delete(tabKey(snapshot.threadId, snapshot.tabId));
+    const attached = external
+      ? await contexts.connectDebugPage(external.endpoint, external.url)
+      : undefined;
+    const target =
+      attached && external ? `${new URL(external.endpoint).origin}:${attached.id}` : undefined;
+    if (target && externalTargets.has(target)) {
+      await attached?.browser.close().catch(constVoid);
+      throw new Error("This IDE browser page is already open in T3; reuse its existing tab.");
+    }
+    if (target) externalTargets.add(target);
+    const release = async () => {
+      if (target) externalTargets.delete(target);
+      await attached?.browser.close().catch(constVoid);
+    };
+    const lease = attached ? externalLease(release) : adopted?.external;
     const desktop =
-      adopted === undefined && (await desktopRenders(snapshot))
+      snapshot.browser !== "server" &&
+      !attached &&
+      adopted === undefined &&
+      (await desktopRenders(snapshot))
         ? await connectDesktop(snapshot)
         : null;
+    if (snapshot.browser === "desktop" && !desktop && !adopted)
+      throw new Error(
+        "The requested desktop browser did not attach. Open the tab in the T3 desktop app connected to its own environment; no server browser was substituted.",
+      );
+    if (lease) opened.push(lease.close);
     if (desktop) opened.push(desktop.close);
     // Attaching over CDP emulates a light scheme; a tab on System follows the desktop's.
     if (desktop) await desktop.page.emulateMedia({ colorScheme: null });
@@ -1273,21 +1335,31 @@ const make = Effect.gen(function* () {
     const isolatedContext =
       adopted === undefined &&
       desktop === null &&
-      ((snapshot.automationOwner !== undefined && snapshot.profileId === undefined) ||
+      !attached &&
+      (snapshot.debug === true ||
+        (snapshot.automationOwner !== undefined && snapshot.profileId === undefined) ||
         snapshot.profileId === INCOGNITO_BROWSER_PROFILE_ID);
     const context =
       adopted?.page.context() ??
+      attached?.page.context() ??
       desktop?.page.context() ??
       (await contexts.contextFor(
         snapshot.profileId ?? "default",
         isolatedContext ? tabKey(snapshot.threadId, snapshot.tabId) : undefined,
+        snapshot.debug,
       ));
     if (isolatedContext) opened.push(() => context.close());
     if (adopted?.page.isClosed()) throw new Error("The popup closed before it opened.");
-    const page = adopted?.page ?? desktop?.page ?? (await context.newPage());
-    if (!desktop) opened.push(() => page.close());
-    if (!desktop) await contextsProvider.grantPreviewPermissions(context, page);
+    const page = adopted?.page ?? attached?.page ?? desktop?.page ?? (await context.newPage());
+    if (!desktop && !attached) opened.push(() => page.close());
+    if (!desktop && !attached) await contextsProvider.grantPreviewPermissions(context, page);
     const cdp = await context.newCDPSession(page);
+    const endpoint = snapshot.debug
+      ? (external?.endpoint ?? contexts.debugEndpoint(context))
+      : undefined;
+    if (snapshot.debug && !endpoint) throw new Error("Debug browser endpoint is unavailable");
+    const debug = endpoint ? new DebugBrowser(endpoint) : undefined;
+    if (debug) await debug.watch(cdp);
     // Tried on Linux only. A page that does not draw again after a stop is lost to everyone.
     const setPainting = desktop || host.platform !== "linux" ? undefined : await pagePainting(page);
     page.setDefaultTimeout(NAVIGATION_TIMEOUT_MS);
@@ -1306,6 +1378,7 @@ const make = Effect.gen(function* () {
       frameSessions: new Map(),
       copyReads: Promise.resolve(),
       copyKeyedUntil: 0,
+      ...(debug ? { debug } : {}),
       createdAt: Date.now(),
       usedAt: Date.now(),
       viewers: new Set(),
@@ -1322,8 +1395,10 @@ const make = Effect.gen(function* () {
           .catch(constVoid);
       },
       isolatedContext,
+      browser: adopted ? adopted.browser : lease ? "external" : desktop ? "desktop" : "server",
       desktop: desktop === null ? null : { close: desktop.close },
       desktopMissed: adopted?.desktopMissed ?? (desktopChannel.available && desktop === null),
+      external: lease ?? null,
       profileId: snapshot.profileId,
       openerTabId: adopted?.openerTabId,
       downloads: [],
@@ -1380,7 +1455,7 @@ const make = Effect.gen(function* () {
     await installPdfDocumentNavigation(cdp, { handleAuthRequests: !desktop });
     // The desktop's page is already a normal browser. A popup's first request
     // precedes this override, so its Sec-CH-UA brands still name HeadlessChrome.
-    if (!desktop) await contextsProvider.presentAsChrome(cdp, host);
+    if (!desktop && !attached) await contextsProvider.presentAsChrome(cdp, host);
     if (!desktop) await recordCopies(cdp);
     cdp.on("Runtime.bindingCalled", ({ name, executionContextId }) => {
       if (name === TITLE_BINDING) return titleChanged(tab, executionContextId);
@@ -1584,13 +1659,13 @@ const make = Effect.gen(function* () {
     page.on("crash", () => reopenCrashedTab(tab));
     tabs.set(key, tab);
     reportLiveTabs();
-    // Desktop pages and popups navigate on their own and can finish loading before these listeners attach.
-    if (desktop || adopted)
+    // Desktop, attached and popup pages can finish loading before listeners attach.
+    if (desktop || attached || adopted)
       void page.waitForLoadState("load").then(() => reportLoaded(tab), constVoid);
     // Existing desktop and popup PDFs can start loading before interception attaches.
     if (
       snapshot.navStatus._tag === "Loading" &&
-      ((!adopted && !desktop) || isPdfAssetUrl(snapshot.navStatus.url))
+      ((!adopted && !desktop && !attached) || isPdfAssetUrl(snapshot.navStatus.url))
     ) {
       tab.loading = true;
       const initialUrl = URL.parse(snapshot.navStatus.url);
@@ -1870,6 +1945,7 @@ const make = Effect.gen(function* () {
       return;
     }
     tab.frameSessions.set(frame, cdp);
+    if (tab.debug) await tab.debug.watch(cdp);
     cdp.on("close", () => {
       if (tab.frameSessions.get(frame) !== cdp) return;
       tab.frameSessions.delete(frame);
@@ -1918,6 +1994,7 @@ const make = Effect.gen(function* () {
       return;
     }
     const url = popup.url();
+    const external = opener.external?.retain();
 
     const controller = [...opener.viewers].find(
       (viewer) => viewer.id === opener.control.controller,
@@ -1927,6 +2004,7 @@ const make = Effect.gen(function* () {
         threadId: opener.threadId,
         ...(/^https?:/i.test(url) ? { url } : {}),
         runtime: "server",
+        ...(opener.debug ? { debug: true } : {}),
         ...(opener.profileId === undefined ? {} : { profileId: opener.profileId }),
         colorScheme: opener.colorScheme,
         openerTabId: opener.tabId,
@@ -1938,6 +2016,8 @@ const make = Effect.gen(function* () {
             page: popup,
             openerTabId: opener.tabId,
             desktopMissed: opener.desktopMissed,
+            browser: opener.browser,
+            ...(external ? { external } : {}),
           }),
       }),
     ).then(
@@ -1945,6 +2025,7 @@ const make = Effect.gen(function* () {
         if (opener.control.agentId === null) controller?.push({ _tag: "popup", tabId: tab.tabId });
       },
       async () => {
+        await external?.close().catch(constVoid);
         await popup.close().catch(constVoid);
       },
     );
@@ -2358,6 +2439,7 @@ const make = Effect.gen(function* () {
     if (!tab) {
       return {
         available: true,
+        browsers: desktopChannel.available ? ["server", "desktop"] : ["server"],
         visible: false,
         tabId: null,
         url: null,
@@ -2373,12 +2455,14 @@ const make = Effect.gen(function* () {
       tab.desktop
         ? withinStatusDeadline(desktopStatusViewport(tab), () => tab.desktopViewport)
         : tab.page.viewportSize(),
-      statusUrl === null || tab.dialog
-        ? null
-        : withinStatusDeadline(
-            tab.page.title().catch(() => ""),
-            () => "",
-          ).then((title) => title || null),
+      tab.debug
+        ? tab.debug.title || null
+        : statusUrl === null || tab.dialog
+          ? null
+          : withinStatusDeadline(
+              tab.page.title().catch(() => ""),
+              () => "",
+            ).then((title) => title || null),
     ]);
     const visible = isVisible(tab);
     return {
@@ -2386,10 +2470,13 @@ const make = Effect.gen(function* () {
       visible,
       ...(visible ? {} : { notVisibleReason: NOT_VISIBLE_REASON }),
       ...(tab.desktopMissed ? { profileWarning: DESKTOP_MISSED_WARNING } : {}),
+      browser: tab.browser,
+      browsers: desktopChannel.available ? (["server", "desktop"] as const) : (["server"] as const),
       tabId: tab.tabId,
       url: statusUrl,
       title,
       loading: tab.loading,
+      ...(tab.debug ? { debug: { endpoint: tab.debug.endpoint, paused: tab.debug.paused } } : {}),
       ...(loadError ? { loadError } : {}),
       control: {
         owner: tabOwner(tab),
@@ -2968,8 +3055,55 @@ const make = Effect.gen(function* () {
           found && (request.tabIdExplicit || found.control.agentId === request.agentSessionId)
             ? found
             : undefined;
+        if (
+          (open.browser !== undefined && open.debugEndpoint) ||
+          (open.browser === "desktop" && open.debug)
+        )
+          throw new ServerBrowserPage.ServerBrowserOperationError({
+            tag: "PreviewAutomationExecutionError",
+            message:
+              "browser selects a built-in desktop or server browser; omit it when attaching debugEndpoint. Desktop selection cannot launch an isolated debug browser.",
+          });
+        if (open.browser === "desktop" && !desktopChannel.available)
+          throw new ServerBrowserPage.ServerBrowserOperationError({
+            tag: "PreviewAutomationExecutionError",
+            message:
+              "No desktop browser channel is connected to this environment. Use the T3 desktop app's own environment, or supply a reachable Chromium debugEndpoint; no server browser was substituted.",
+          });
+        if (existing && open.browser && existing.browser !== open.browser)
+          throw new ServerBrowserPage.ServerBrowserOperationError({
+            tag: "PreviewAutomationExecutionError",
+            message:
+              "The current tab uses another browser. Pass reuseExistingTab=false to open the selected browser without changing this tab.",
+          });
+        if (existing && open.debug !== undefined && open.debug !== Boolean(existing.debug))
+          throw new ServerBrowserPage.ServerBrowserOperationError({
+            tag: "PreviewAutomationExecutionError",
+            message:
+              "This tab uses a different browser mode. Pass reuseExistingTab=false for a new debug or normal browser.",
+          });
+        if (open.debugEndpoint && open.debug === false)
+          throw new ServerBrowserPage.ServerBrowserOperationError({
+            tag: "PreviewAutomationExecutionError",
+            message: "An IDE browser endpoint requires debug mode.",
+          });
+        if (existing && open.debugEndpoint && existing.debug?.endpoint !== open.debugEndpoint)
+          throw new ServerBrowserPage.ServerBrowserOperationError({
+            tag: "PreviewAutomationExecutionError",
+            message:
+              "The current tab uses another browser. Pass reuseExistingTab=false to connect the IDE browser.",
+          });
         const navigationTimeout = Math.min(request.timeoutMs, NAVIGATION_TIMEOUT_MS);
-        const profileId = existing ? undefined : resolveOpenProfile(open.profileId);
+        if ((open.debug || open.debugEndpoint) && open.profileId !== undefined)
+          throw new ServerBrowserPage.ServerBrowserOperationError({
+            tag: "PreviewAutomationExecutionError",
+            message: "Debug browsers use a separate temporary profile; omit profileId.",
+          });
+        const profileId = existing
+          ? undefined
+          : open.debug || open.debugEndpoint
+            ? INCOGNITO_BROWSER_PROFILE_ID
+            : resolveOpenProfile(open.profileId);
         if (!existing) closeIdleAgentTabs();
         const tab =
           existing ??
@@ -2980,12 +3114,24 @@ const make = Effect.gen(function* () {
                 ...(url ? { url } : {}),
                 ...(profileId === undefined ? {} : { profileId }),
                 runtime: "server",
+                ...(open.browser === undefined ? {} : { browser: open.browser }),
                 reveal: false,
                 automationOwner: request.agentSessionId,
+                ...(open.debug || open.debugEndpoint ? { debug: true } : {}),
+                ...(open.debugEndpoint
+                  ? {
+                      beforePublish: (snapshot: PreviewSessionSnapshot) =>
+                        externalEndpoints.set(tabKey(snapshot.threadId, snapshot.tabId), {
+                          endpoint: open.debugEndpoint!,
+                          ...(url ? { url } : {}),
+                        }),
+                    }
+                  : {}),
               },
               { reclaimIdleSlot: true },
             ),
           ));
+        existing?.debug?.signal.throwIfAborted();
         if (existing?.dialog)
           throw new BrowserControlInterrupted({
             message:
@@ -3165,6 +3311,15 @@ const make = Effect.gen(function* () {
     request: PreviewAutomationRequest,
     deadlineMs: number,
   ) => {
+    if (tab.debug) return tab.debug.run(() => executeUnpausedOperation(tab, request, deadlineMs));
+    return executeUnpausedOperation(tab, request, deadlineMs);
+  };
+
+  const executeUnpausedOperation = async (
+    tab: ServerTab,
+    request: PreviewAutomationRequest,
+    deadlineMs: number,
+  ) => {
     // One deadline for the whole action. Time spent queued behind other work, or waiting for a page
     // that wakes up, counts against it.
     const timeoutMs = Math.max(1, Math.floor(deadlineMs - performance.now()));
@@ -3315,6 +3470,7 @@ const make = Effect.gen(function* () {
           tab.cdp,
           input as PreviewAutomationEvaluateInput,
           timeoutMs,
+          tab.debug?.signal,
         );
       case "waitFor":
         return ServerBrowserPage.waitFor(tab.page, input as PreviewAutomationWaitForInput);
