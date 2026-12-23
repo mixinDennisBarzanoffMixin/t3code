@@ -117,6 +117,10 @@ const makeJpeg = (width: number, height: number) => {
 
 function makeSession(viewport: { width: number; height: number }) {
   const events = new NodeEvents.EventEmitter();
+  // As Chromium: a debugger enabled on a stopped page is told it is stopped.
+  let stopped = false;
+  events.on("Debugger.paused", () => (stopped = true));
+  events.on("Debugger.resumed", () => (stopped = false));
   return {
     on: vi.fn((name: string, callback: (...args: unknown[]) => void) => events.on(name, callback)),
     off: (name: string, callback: (...args: unknown[]) => void) => events.off(name, callback),
@@ -125,6 +129,7 @@ function makeSession(viewport: { width: number; height: number }) {
       Promise.all(events.listeners(name).map((listener) => listener(...args))),
     detach: vi.fn(async () => {}),
     send: vi.fn(async (method: string, input?: unknown): Promise<Record<string, unknown>> => {
+      if (method === "Debugger.enable" && stopped) events.emit("Debugger.paused");
       if (method === "Page.getNavigationHistory") return { currentIndex: 0, entries: [{}] };
       if (method === "Page.getLayoutMetrics") return { cssVisualViewport: { pageX: 0, pageY: 0 } };
       if (method === "Page.captureScreenshot") {

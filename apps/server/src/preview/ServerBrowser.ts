@@ -1534,16 +1534,19 @@ const make = Effect.gen(function* () {
       });
       // A read a navigation broke has a fresh page to measure.
       cdp.on("Page.loadEventFired", remeasure);
-      // Closing a dialog resizes nothing, and the host can close it without us.
-      cdp.on("Page.javascriptDialogClosed", () => {
-        const shown = tab.dialog !== null;
-        tab.dialog = null;
-        // A viewer keeps showing the dialog until it hears the dialog is gone.
-        if (shown) broadcastControl(tab);
-        return remeasure();
-      });
-      await cdp.send("Page.enable");
+      // Closing a dialog resizes nothing.
+      cdp.on("Page.javascriptDialogClosed", remeasure);
     }
+    // Others close dialogs too: the desktop shell, or another client of a debug browser (an IDE, a
+    // script). Without this the tab refuses every operation for a dialog that no longer exists.
+    cdp.on("Page.javascriptDialogClosed", () => {
+      // HTTP sign-in is our own prompt, not a page dialog.
+      if (!tab.dialog || tab.dialog.type === "auth") return;
+      tab.dialog = null;
+      // A viewer keeps showing the dialog until it hears the dialog is gone.
+      broadcastControl(tab);
+    });
+    await cdp.send("Page.enable");
     // Playwright's `request.frame()` throws for a request issued before its frame exists, and a
     // throw from a page listener is uncaught, so such a request is not a main-frame navigation.
     const isMainFrameNavigation = (request: {
@@ -3094,14 +3097,19 @@ const make = Effect.gen(function* () {
   ): Promise<unknown> => {
     const input = request.input;
     switch (request.operation) {
-      case "status":
-        return statusWithTitle(
+      case "status": {
+        const shown =
           request.tabId === undefined
             ? latestThreadTab(request.threadId, request.agentSessionId)
-            : tabs.get(tabKey(request.threadId, request.tabId)),
+            : tabs.get(tabKey(request.threadId, request.tabId));
+        // Do not report a pause its IDE has already left.
+        if (shown?.debug?.paused) await shown.debug.recheck();
+        return statusWithTitle(
+          shown,
           request.agentSessionId,
           request.threadId,
         );
+      }
       case "open": {
         if (!request.agentSessionId)
           throw new BrowserControlInterrupted({

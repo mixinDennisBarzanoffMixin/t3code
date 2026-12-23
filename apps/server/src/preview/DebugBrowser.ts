@@ -6,6 +6,7 @@ export class DebugBrowser {
   title = "";
   private readonly stopped = new Set<CDPSession>();
   private controller = new AbortController();
+  private checking: Promise<unknown> | undefined;
 
   readonly endpoint: string;
 
@@ -32,16 +33,36 @@ export class DebugBrowser {
         }),
       );
     });
-    const resumed = () => {
-      this.stopped.delete(session);
-      if (!this.paused && this.controller.signal.aborted) this.controller = new AbortController();
-    };
-    session.on("Debugger.resumed", resumed);
-    session.on("close", resumed);
+    session.on("Debugger.resumed", () => this.resumed(session));
+    session.on("close", () => this.resumed(session));
     await session.send("Debugger.enable");
   }
 
+  private resumed(session: CDPSession) {
+    this.stopped.delete(session);
+    if (!this.paused && this.controller.signal.aborted) this.controller = new AbortController();
+  }
+
+  /**
+   * A page stays paused while any client has its debugger on, so a pause outlives the IDE that made
+   * it: ours holds it. Turning ours off and on again lets such a page run; while the IDE is still
+   * there the page stays paused and Chromium tells us so again.
+   */
+  async recheck() {
+    this.checking ??= Promise.all(
+      [...this.stopped].map(async (session) => {
+        await session.send("Debugger.disable");
+        this.resumed(session);
+        await session.send("Debugger.enable");
+      }),
+    ).finally(() => {
+      this.checking = undefined;
+    });
+    await this.checking;
+  }
+
   async run<A>(operation: () => Promise<A>): Promise<A> {
+    if (this.paused) await this.recheck();
     const signal = this.signal;
     signal.throwIfAborted();
     let abort: () => void = () => {};
